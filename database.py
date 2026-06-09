@@ -8,18 +8,12 @@ DB_PATH = "data/orbitguard.db"
 
 
 def conectar():
-    """
-    Cria conexão com o banco SQLite.
-    """
     os.makedirs("data", exist_ok=True)
     conexao = sqlite3.connect(DB_PATH)
     return conexao
 
 
 def criar_tabelas():
-    """
-    Cria a tabela principal e garante que as colunas novas existam.
-    """
     conexao = conectar()
     cursor = conexao.cursor()
 
@@ -31,6 +25,7 @@ def criar_tabelas():
             nome_original TEXT,
             caminho_imagem TEXT NOT NULL,
             image_hash TEXT,
+            origem_midia_hash TEXT,
             classe_detectada TEXT NOT NULL,
             confianca REAL NOT NULL,
             nivel_risco TEXT NOT NULL,
@@ -41,18 +36,49 @@ def criar_tabelas():
         )
     """)
 
-    colunas_novas = {
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS registros_midia (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            data_hora TEXT NOT NULL,
+            tipo_midia TEXT NOT NULL,
+            nome_original TEXT NOT NULL,
+            nome_arquivo TEXT NOT NULL,
+            caminho_arquivo TEXT NOT NULL,
+            media_hash TEXT,
+            fps REAL,
+            total_frames INTEGER,
+            frames_analisados INTEGER,
+            observacao TEXT
+        )
+    """)
+
+    colunas_analises = {
         "nome_original": "TEXT",
         "image_hash": "TEXT",
+        "origem_midia_hash": "TEXT",
         "x": "REAL",
         "y": "REAL",
         "width": "REAL",
         "height": "REAL"
     }
 
-    for coluna, tipo in colunas_novas.items():
+    for coluna, tipo in colunas_analises.items():
         try:
             cursor.execute(f"ALTER TABLE analises ADD COLUMN {coluna} {tipo}")
+        except sqlite3.OperationalError:
+            pass
+
+    colunas_midia = {
+        "media_hash": "TEXT",
+        "fps": "REAL",
+        "total_frames": "INTEGER",
+        "frames_analisados": "INTEGER",
+        "observacao": "TEXT"
+    }
+
+    for coluna, tipo in colunas_midia.items():
+        try:
+            cursor.execute(f"ALTER TABLE registros_midia ADD COLUMN {coluna} {tipo}")
         except sqlite3.OperationalError:
             pass
 
@@ -68,16 +94,12 @@ def salvar_analise(
     nivel_risco,
     nome_original=None,
     image_hash=None,
+    origem_midia_hash=None,
     x=None,
     y=None,
     width=None,
     height=None
 ):
-    """
-    Salva uma detecção no banco.
-    Cada objeto detectado vira uma linha.
-    """
-
     conexao = conectar()
     cursor = conexao.cursor()
 
@@ -90,6 +112,7 @@ def salvar_analise(
             nome_original,
             caminho_imagem,
             image_hash,
+            origem_midia_hash,
             classe_detectada,
             confianca,
             nivel_risco,
@@ -98,13 +121,14 @@ def salvar_analise(
             width,
             height
         )
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     """, (
         data_hora,
         nome_imagem,
         nome_original,
         caminho_imagem,
         image_hash,
+        origem_midia_hash,
         classe_detectada,
         confianca,
         nivel_risco,
@@ -119,9 +143,6 @@ def salvar_analise(
 
 
 def buscar_historico():
-    """
-    Retorna todo o histórico de análises.
-    """
     conexao = conectar()
 
     query = """
@@ -132,6 +153,7 @@ def buscar_historico():
             nome_original,
             caminho_imagem,
             image_hash,
+            origem_midia_hash,
             classe_detectada,
             confianca,
             nivel_risco,
@@ -149,44 +171,107 @@ def buscar_historico():
     return df
 
 
-def buscar_por_hash(image_hash):
-    """
-    Busca análises de uma imagem já registrada pelo hash.
-    Mesmo que o app.py atual não use, pode deixar aqui para futuras versões.
-    """
+def salvar_registro_midia(
+    tipo_midia,
+    nome_original,
+    nome_arquivo,
+    caminho_arquivo,
+    media_hash=None,
+    fps=None,
+    total_frames=None,
+    frames_analisados=None,
+    observacao=None
+):
+    conexao = conectar()
+    cursor = conexao.cursor()
+
+    data_hora = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+    cursor.execute("""
+        INSERT INTO registros_midia (
+            data_hora,
+            tipo_midia,
+            nome_original,
+            nome_arquivo,
+            caminho_arquivo,
+            media_hash,
+            fps,
+            total_frames,
+            frames_analisados,
+            observacao
+        )
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    """, (
+        data_hora,
+        tipo_midia,
+        nome_original,
+        nome_arquivo,
+        caminho_arquivo,
+        media_hash,
+        fps,
+        total_frames,
+        frames_analisados,
+        observacao
+    ))
+
+    conexao.commit()
+    conexao.close()
+
+
+def buscar_registros_midia():
     conexao = conectar()
 
     query = """
-        SELECT 
+        SELECT
             id,
             data_hora,
-            nome_imagem,
+            tipo_midia,
             nome_original,
-            caminho_imagem,
-            image_hash,
-            classe_detectada,
-            confianca,
-            nivel_risco,
-            x,
-            y,
-            width,
-            height
-        FROM analises
-        WHERE image_hash = ?
+            nome_arquivo,
+            caminho_arquivo,
+            media_hash,
+            fps,
+            total_frames,
+            frames_analisados,
+            observacao
+        FROM registros_midia
         ORDER BY id DESC
     """
 
-    df = pd.read_sql_query(query, conexao, params=(image_hash,))
+    df = pd.read_sql_query(query, conexao)
+
+    conexao.close()
+    return df
+
+
+def buscar_midia_por_hash(media_hash):
+    conexao = conectar()
+
+    query = """
+        SELECT
+            id,
+            data_hora,
+            tipo_midia,
+            nome_original,
+            nome_arquivo,
+            caminho_arquivo,
+            media_hash,
+            fps,
+            total_frames,
+            frames_analisados,
+            observacao
+        FROM registros_midia
+        WHERE media_hash = ?
+        ORDER BY id DESC
+    """
+
+    df = pd.read_sql_query(query, conexao, params=(media_hash,))
 
     conexao.close()
     return df
 
 
 def limpar_historico():
-    """
-    Apaga todos os registros da tabela analises.
-    Não apaga as imagens da pasta uploads.
-    """
     conexao = conectar()
     cursor = conexao.cursor()
 
@@ -194,4 +279,13 @@ def limpar_historico():
 
     conexao.commit()
     conexao.close()
-    
+
+
+def limpar_registros_midia():
+    conexao = conectar()
+    cursor = conexao.cursor()
+
+    cursor.execute("DELETE FROM registros_midia")
+
+    conexao.commit()
+    conexao.close()

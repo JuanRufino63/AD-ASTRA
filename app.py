@@ -2,16 +2,28 @@ import streamlit as st
 import pandas as pd
 import os
 import hashlib
+import cv2
+import tempfile
+import time
 from io import BytesIO
 from PIL import Image, ImageDraw
 import plotly.express as px
 from datetime import datetime
 
-from database import criar_tabelas, salvar_analise, buscar_historico
+from database import (
+    criar_tabelas,
+    salvar_analise,
+    buscar_historico,
+    salvar_registro_midia,
+    buscar_registros_midia,
+    buscar_midia_por_hash
+)
+
 from detector import analisar_imagem_roboflow, calcular_risco, obter_modelo_usado
 
 
 os.makedirs("uploads", exist_ok=True)
+os.makedirs("uploads/videos", exist_ok=True)
 os.makedirs("data", exist_ok=True)
 
 criar_tabelas()
@@ -127,8 +139,8 @@ st.markdown("""
 """, unsafe_allow_html=True)
 
 
-def gerar_hash_imagem(bytes_imagem):
-    return hashlib.md5(bytes_imagem).hexdigest()
+def gerar_hash_bytes(bytes_arquivo):
+    return hashlib.md5(bytes_arquivo).hexdigest()
 
 
 def preparar_historico():
@@ -139,6 +151,7 @@ def preparar_historico():
 
     colunas_necessarias = {
         "image_hash": None,
+        "origem_midia_hash": None,
         "nome_original": None,
         "x": None,
         "y": None,
@@ -166,9 +179,7 @@ def buscar_imagem_repetida_por_hash(image_hash):
     if "image_hash" not in df.columns:
         return pd.DataFrame()
 
-    df_existente = df[df["image_hash"] == image_hash].copy()
-
-    return df_existente
+    return df[df["image_hash"] == image_hash].copy()
 
 
 def desenhar_deteccoes(imagem, deteccoes):
@@ -363,11 +374,12 @@ with col_m4:
 
 st.write("")
 
-aba_analise, aba_historico, aba_imagens, aba_graficos = st.tabs([
+aba_analise, aba_historico, aba_registro, aba_graficos, aba_video = st.tabs([
     "📸 Analisar imagem",
     "📋 Histórico",
-    "🖼️ Registro de imagens",
-    "📊 Gráficos"
+    "🗂️ Registro de mídias",
+    "📊 Gráficos",
+    "🎥 Simulação em vídeo"
 ])
 
 
@@ -386,7 +398,7 @@ with aba_analise:
 
     if imagem_enviada is not None:
         bytes_imagem = imagem_enviada.getvalue()
-        image_hash = gerar_hash_imagem(bytes_imagem)
+        image_hash = gerar_hash_bytes(bytes_imagem)
         imagem = Image.open(BytesIO(bytes_imagem)).convert("RGB")
 
         col1, col2 = st.columns([1.2, 0.8])
@@ -435,6 +447,18 @@ with aba_analise:
 
                 imagem.save(caminho_imagem)
 
+                midia_existente = buscar_midia_por_hash(image_hash)
+
+                if midia_existente.empty:
+                    salvar_registro_midia(
+                        tipo_midia="imagem",
+                        nome_original=imagem_enviada.name,
+                        nome_arquivo=nome_arquivo,
+                        caminho_arquivo=caminho_imagem,
+                        media_hash=image_hash,
+                        observacao="Imagem enviada para análise individual."
+                    )
+
                 try:
                     with st.spinner("Analisando imagem com o modelo Roboflow..."):
                         deteccoes = analisar_imagem_roboflow(caminho_imagem)
@@ -447,6 +471,7 @@ with aba_analise:
                                 nome_original=imagem_enviada.name,
                                 caminho_imagem=caminho_imagem,
                                 image_hash=image_hash,
+                                origem_midia_hash=image_hash,
                                 classe_detectada=detecao["classe"],
                                 confianca=detecao["confianca"],
                                 nivel_risco=nivel_risco,
@@ -461,6 +486,7 @@ with aba_analise:
                             nome_original=imagem_enviada.name,
                             caminho_imagem=caminho_imagem,
                             image_hash=image_hash,
+                            origem_midia_hash=image_hash,
                             classe_detectada="nenhum_objeto",
                             confianca=0,
                             nivel_risco=nivel_risco,
@@ -544,109 +570,105 @@ with aba_historico:
         )
 
 
-with aba_imagens:
-    st.markdown("## 🖼️ Registro de imagens analisadas")
+with aba_registro:
+    st.markdown("## 🗂️ Registro de mídias enviadas")
 
+    df_midias = buscar_registros_midia()
     df_historico = preparar_historico()
 
-    if df_historico.empty:
-        st.info("Nenhuma imagem registrada ainda.")
+    if df_midias.empty:
+        st.info("Nenhuma mídia registrada ainda.")
     else:
-        if "image_hash" in df_historico.columns:
-            imagens_unicas = (
-                df_historico
-                .sort_values("data_hora", ascending=False)
-                .drop_duplicates(subset=["image_hash"])
-            )
-        else:
-            imagens_unicas = (
-                df_historico
-                .sort_values("data_hora", ascending=False)
-                .drop_duplicates(subset=["nome_imagem"])
-            )
+        df_midias["data_hora"] = pd.to_datetime(df_midias["data_hora"], errors="coerce")
 
-        st.write(f"Total de imagens únicas registradas: **{len(imagens_unicas)}**")
+        col_reg1, col_reg2, col_reg3 = st.columns(3)
+
+        col_reg1.metric("Mídias registradas", len(df_midias))
+        col_reg2.metric("Imagens enviadas", len(df_midias[df_midias["tipo_midia"] == "imagem"]))
+        col_reg3.metric("Vídeos enviados", len(df_midias[df_midias["tipo_midia"] == "video"]))
+
+        tipo_filtro = st.multiselect(
+            "Filtrar por tipo de mídia",
+            options=sorted(df_midias["tipo_midia"].dropna().unique()),
+            default=sorted(df_midias["tipo_midia"].dropna().unique())
+        )
+
+        df_midias_filtrado = df_midias[df_midias["tipo_midia"].isin(tipo_filtro)]
 
         modo_visualizacao = st.radio(
             "Modo de visualização",
-            ["Galeria", "Lista detalhada"],
+            ["Cards", "Tabela"],
             horizontal=True
         )
 
-        if modo_visualizacao == "Galeria":
-            colunas_por_linha = st.slider(
-                "Quantidade de imagens por linha",
-                min_value=2,
-                max_value=5,
-                value=3
+        if modo_visualizacao == "Tabela":
+            st.dataframe(df_midias_filtrado, use_container_width=True)
+
+            csv_midias = df_midias_filtrado.to_csv(index=False).encode("utf-8")
+
+            st.download_button(
+                "Baixar registro de mídias em CSV",
+                data=csv_midias,
+                file_name="registro_midias_orbitguard.csv",
+                mime="text/csv"
             )
 
-            linhas = [
-                imagens_unicas.iloc[i:i + colunas_por_linha]
-                for i in range(0, len(imagens_unicas), colunas_por_linha)
-            ]
-
-            for linha in linhas:
-                cols = st.columns(colunas_por_linha)
-
-                for idx, (_, row) in enumerate(linha.iterrows()):
-                    with cols[idx]:
-                        caminho = row["caminho_imagem"]
-
-                        if os.path.exists(caminho):
-                            imagem_galeria = Image.open(caminho).convert("RGB")
-
-                            if "image_hash" in df_historico.columns:
-                                df_img = df_historico[df_historico["image_hash"] == row["image_hash"]]
-                            else:
-                                df_img = df_historico[df_historico["nome_imagem"] == row["nome_imagem"]]
-
-                            dets_img = converter_df_para_deteccoes(df_img)
-                            imagem_com_caixas = desenhar_deteccoes(imagem_galeria, dets_img)
-
-                            st.image(imagem_com_caixas, use_container_width=True)
-
-                        nome_exibicao = row["nome_original"] if pd.notna(row["nome_original"]) else row["nome_imagem"]
-
-                        st.caption(f"**{nome_exibicao}**")
-                        st.caption(f"Risco: {row['nivel_risco']}")
-                        st.caption(f"Data: {row['data_hora']}")
-
         else:
-            for _, row in imagens_unicas.iterrows():
-                nome_exibicao = row["nome_original"] if pd.notna(row["nome_original"]) else row["nome_imagem"]
+            for _, midia in df_midias_filtrado.iterrows():
+                tipo = midia["tipo_midia"]
+                nome_original = midia["nome_original"]
+                caminho = midia["caminho_arquivo"]
+                media_hash = midia["media_hash"]
 
-                with st.expander(f"{nome_exibicao} — {row['nivel_risco']}"):
-                    col_img, col_info = st.columns([1, 1])
+                titulo = f"{'🖼️' if tipo == 'imagem' else '🎥'} {nome_original}"
 
-                    with col_img:
-                        caminho = row["caminho_imagem"]
+                with st.expander(titulo):
+                    col_preview, col_info = st.columns([1, 1])
 
+                    with col_preview:
                         if os.path.exists(caminho):
-                            imagem_lista = Image.open(caminho).convert("RGB")
+                            if tipo == "imagem":
+                                imagem_registro = Image.open(caminho).convert("RGB")
 
-                            if "image_hash" in df_historico.columns:
-                                df_img = df_historico[df_historico["image_hash"] == row["image_hash"]]
-                            else:
-                                df_img = df_historico[df_historico["nome_imagem"] == row["nome_imagem"]]
+                                df_img = df_historico[df_historico["origem_midia_hash"] == media_hash]
 
-                            dets_img = converter_df_para_deteccoes(df_img)
-                            imagem_com_caixas = desenhar_deteccoes(imagem_lista, dets_img)
+                                if not df_img.empty:
+                                    dets_img = converter_df_para_deteccoes(df_img)
+                                    imagem_com_caixas = desenhar_deteccoes(imagem_registro, dets_img)
+                                    st.image(imagem_com_caixas, use_container_width=True)
+                                else:
+                                    st.image(imagem_registro, use_container_width=True)
 
-                            st.image(imagem_com_caixas, use_container_width=True)
+                            elif tipo == "video":
+                                st.video(caminho)
                         else:
-                            st.warning("Imagem não encontrada na pasta uploads.")
+                            st.warning("Arquivo não encontrado no caminho salvo.")
 
                     with col_info:
-                        st.write(f"**Data/Hora:** {row['data_hora']}")
-                        st.write(f"**Caminho:** {row['caminho_imagem']}")
-                        st.write(f"**Nível de risco:** {row['nivel_risco']}")
+                        st.write(f"**Tipo:** {tipo}")
+                        st.write(f"**Nome original:** {nome_original}")
+                        st.write(f"**Nome salvo:** {midia['nome_arquivo']}")
+                        st.write(f"**Data/Hora:** {midia['data_hora']}")
+                        st.write(f"**Caminho:** {caminho}")
+                        st.write(f"**Hash:** `{media_hash}`")
 
-                        if "image_hash" in row and pd.notna(row["image_hash"]):
-                            st.write(f"**Hash:** `{row['image_hash']}`")
+                        if tipo == "video":
+                            st.write(f"**FPS:** {midia['fps']}")
+                            st.write(f"**Total de frames:** {midia['total_frames']}")
+                            st.write(f"**Frames previstos para análise:** {midia['frames_analisados']}")
 
-                        st.write("**Detecções da imagem:**")
-                        st.dataframe(df_img, use_container_width=True)
+                        if pd.notna(midia["observacao"]):
+                            st.write(f"**Observação:** {midia['observacao']}")
+
+                        if not df_historico.empty:
+                            df_relacionado = df_historico[df_historico["origem_midia_hash"] == media_hash]
+
+                            st.write("### Análises relacionadas")
+
+                            if df_relacionado.empty:
+                                st.info("Nenhuma análise relacionada encontrada.")
+                            else:
+                                st.dataframe(df_relacionado, use_container_width=True)
 
 
 with aba_graficos:
@@ -669,7 +691,7 @@ with aba_graficos:
                     "Distribuição de risco",
                     "Confiança média por classe",
                     "Análises ao longo do tempo",
-                    "Quantidade por imagem",
+                    "Quantidade por imagem/frame",
                     "Dispersão das posições detectadas"
                 ]
             )
@@ -684,7 +706,7 @@ with aba_graficos:
             else:
                 imagens_unicas_total = df_historico["nome_imagem"].nunique()
 
-            st.write(f"**Imagens únicas analisadas:** {imagens_unicas_total}")
+            st.write(f"**Imagens/frames únicos analisados:** {imagens_unicas_total}")
             st.write(f"**Detecções registradas:** {len(df_graficos)}")
             st.write(f"**Classes detectadas:** {df_graficos['classe_detectada'].nunique()}")
             st.write(f"**Riscos diferentes:** {df_historico['nivel_risco'].nunique()}")
@@ -713,18 +735,24 @@ with aba_graficos:
                 st.plotly_chart(fig, use_container_width=True)
 
             elif tipo_grafico == "Distribuição de risco":
+                if "image_hash" in df_historico.columns and df_historico["image_hash"].notna().any():
+                    df_risco_base = df_historico.drop_duplicates(subset=["image_hash"])
+                else:
+                    df_risco_base = df_historico.drop_duplicates(subset=["nome_imagem"])
+
                 df_plot = (
-                    df_historico["nivel_risco"]
+                    df_risco_base["nivel_risco"]
                     .value_counts()
                     .reset_index()
                 )
+
                 df_plot.columns = ["Nível de risco", "Quantidade"]
 
                 fig = px.pie(
                     df_plot,
                     names="Nível de risco",
                     values="Quantidade",
-                    title="Distribuição dos níveis de risco",
+                    title="Distribuição dos níveis de risco por imagem/frame analisado",
                     hole=0.45
                 )
 
@@ -775,13 +803,13 @@ with aba_graficos:
                     x="Data",
                     y="Quantidade",
                     markers=True,
-                    title="Quantidade de imagens únicas analisadas ao longo do tempo"
+                    title="Quantidade de imagens/frames analisados ao longo do tempo"
                 )
 
                 fig.update_layout(template="plotly_dark", title_x=0.02, height=500)
                 st.plotly_chart(fig, use_container_width=True)
 
-            elif tipo_grafico == "Quantidade por imagem":
+            elif tipo_grafico == "Quantidade por imagem/frame":
                 df_plot = (
                     df_graficos
                     .groupby("nome_imagem", as_index=False)
@@ -789,15 +817,15 @@ with aba_graficos:
                     .sort_values("size", ascending=False)
                 )
 
-                df_plot.columns = ["Imagem", "Quantidade"]
+                df_plot.columns = ["Imagem/Frame", "Quantidade"]
 
                 fig = px.bar(
                     df_plot,
                     x="Quantidade",
-                    y="Imagem",
+                    y="Imagem/Frame",
                     orientation="h",
                     text="Quantidade",
-                    title="Quantidade de detecções por imagem"
+                    title="Quantidade de detecções por imagem/frame"
                 )
 
                 fig.update_layout(template="plotly_dark", title_x=0.02, height=600)
@@ -821,3 +849,337 @@ with aba_graficos:
 
                     fig.update_layout(template="plotly_dark", title_x=0.02, height=500)
                     st.plotly_chart(fig, use_container_width=True)
+
+
+with aba_video:
+    st.markdown("## 🎥 Simulação em tempo real com vídeo local")
+
+    st.markdown("""
+    Este modo simula um sistema de monitoramento orbital em tempo real.
+    Um vídeo local é lido frame por frame, e alguns frames são enviados ao modelo Roboflow
+    para detecção de satélites, foguetes e detritos espaciais.
+
+    O vídeo original é registrado na aba **Registro de mídias**.
+    Os frames analisados são registrados no histórico e relacionados ao vídeo original.
+    """)
+
+    st.info(f"Modelo Roboflow utilizado: **{obter_modelo_usado()}**")
+
+    video_enviado = st.file_uploader(
+        "Envie um vídeo local para simulação",
+        type=["mp4", "avi", "mov", "mkv"],
+        key="video_simulacao"
+    )
+
+    col_config1, col_config2, col_config3 = st.columns(3)
+
+    with col_config1:
+        intervalo_frames = st.slider(
+            "Analisar a cada quantos frames?",
+            min_value=5,
+            max_value=120,
+            value=30,
+            step=5
+        )
+
+    with col_config2:
+        limite_frames = st.slider(
+            "Limite máximo de frames processados",
+            min_value=30,
+            max_value=600,
+            value=180,
+            step=30
+        )
+
+    with col_config3:
+        delay_visual = st.slider(
+            "Delay visual entre frames",
+            min_value=0.00,
+            max_value=0.20,
+            value=0.03,
+            step=0.01
+        )
+
+    st.warning("""
+    Para evitar muitas chamadas na API do Roboflow, o sistema não analisa todos os frames.
+    Por padrão, ele analisa um frame a cada 30 frames.
+    """)
+
+    if video_enviado is not None:
+        bytes_video = video_enviado.getvalue()
+        hash_video = gerar_hash_bytes(bytes_video)
+
+        extensao_video = os.path.splitext(video_enviado.name)[1]
+        timestamp_video = datetime.now().strftime("%Y%m%d_%H%M%S")
+        nome_video = f"{timestamp_video}_{video_enviado.name}"
+        caminho_video = os.path.join("uploads", "videos", nome_video)
+
+        if not os.path.exists(caminho_video):
+            with open(caminho_video, "wb") as arquivo_video:
+                arquivo_video.write(bytes_video)
+
+        st.success("Vídeo carregado com sucesso.")
+
+        with st.expander("Visualizar vídeo original"):
+            st.video(caminho_video)
+
+        iniciar_video = st.button(
+            "🚀 Iniciar simulação com Roboflow",
+            use_container_width=True
+        )
+
+        if iniciar_video:
+            cap = cv2.VideoCapture(caminho_video)
+
+            if not cap.isOpened():
+                st.error("Não foi possível abrir o vídeo.")
+            else:
+                fps = cap.get(cv2.CAP_PROP_FPS)
+                total_frames_video = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+
+                if total_frames_video <= 0:
+                    frames_previstos = 0
+                else:
+                    frames_previstos = max(1, min(limite_frames, total_frames_video) // intervalo_frames)
+
+                midia_video_existente = buscar_midia_por_hash(hash_video)
+
+                if midia_video_existente.empty:
+                    salvar_registro_midia(
+                        tipo_midia="video",
+                        nome_original=video_enviado.name,
+                        nome_arquivo=nome_video,
+                        caminho_arquivo=caminho_video,
+                        media_hash=hash_video,
+                        fps=float(fps),
+                        total_frames=int(total_frames_video),
+                        frames_analisados=int(frames_previstos),
+                        observacao="Vídeo enviado para simulação de monitoramento em tempo real."
+                    )
+
+                col_info1, col_info2, col_info3 = st.columns(3)
+
+                col_info1.metric("FPS do vídeo", round(fps, 2))
+                col_info2.metric("Frames totais", total_frames_video)
+                col_info3.metric("Frames analisados", f"1 a cada {intervalo_frames}")
+
+                placeholder_video = st.empty()
+                placeholder_status = st.empty()
+                placeholder_tabela = st.empty()
+                placeholder_risco = st.empty()
+
+                todas_deteccoes = []
+
+                frame_atual = 0
+                ultima_imagem_com_deteccao = None
+
+                progresso = st.progress(0)
+
+                while True:
+                    sucesso, frame = cap.read()
+
+                    if not sucesso:
+                        break
+
+                    if frame_atual >= limite_frames:
+                        break
+
+                    frame_rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+                    imagem_pil = Image.fromarray(frame_rgb)
+
+                    if frame_atual % intervalo_frames == 0:
+                        caminho_frame = os.path.join(
+                            tempfile.gettempdir(),
+                            f"frame_orbitguard_{frame_atual}.jpg"
+                        )
+
+                        imagem_pil.save(caminho_frame)
+
+                        try:
+                            deteccoes = analisar_imagem_roboflow(caminho_frame)
+                            nivel_risco = calcular_risco(deteccoes)
+
+                            ultima_imagem_com_deteccao = desenhar_deteccoes(
+                                imagem_pil,
+                                deteccoes
+                            )
+
+                            with open(caminho_frame, "rb") as arquivo_frame:
+                                bytes_frame = arquivo_frame.read()
+
+                            hash_frame = gerar_hash_bytes(bytes_frame)
+
+                            nome_frame = f"video_frame_{datetime.now().strftime('%Y%m%d_%H%M%S')}_{frame_atual}.jpg"
+                            caminho_frame_upload = os.path.join("uploads", nome_frame)
+
+                            imagem_pil.save(caminho_frame_upload)
+
+                            df_frame_existente = buscar_imagem_repetida_por_hash(hash_frame)
+
+                            if df_frame_existente.empty:
+                                if len(deteccoes) > 0:
+                                    for d in deteccoes:
+                                        todas_deteccoes.append({
+                                            "frame": frame_atual,
+                                            "classe": d.get("classe"),
+                                            "confianca": d.get("confianca"),
+                                            "x": d.get("x"),
+                                            "y": d.get("y"),
+                                            "width": d.get("width"),
+                                            "height": d.get("height"),
+                                            "nivel_risco": nivel_risco
+                                        })
+
+                                        salvar_analise(
+                                            nome_imagem=nome_frame,
+                                            nome_original=f"frame_{frame_atual}_video",
+                                            caminho_imagem=caminho_frame_upload,
+                                            image_hash=hash_frame,
+                                            origem_midia_hash=hash_video,
+                                            classe_detectada=d.get("classe"),
+                                            confianca=d.get("confianca"),
+                                            nivel_risco=nivel_risco,
+                                            x=d.get("x"),
+                                            y=d.get("y"),
+                                            width=d.get("width"),
+                                            height=d.get("height")
+                                        )
+                                else:
+                                    salvar_analise(
+                                        nome_imagem=nome_frame,
+                                        nome_original=f"frame_{frame_atual}_video",
+                                        caminho_imagem=caminho_frame_upload,
+                                        image_hash=hash_frame,
+                                        origem_midia_hash=hash_video,
+                                        classe_detectada="nenhum_objeto",
+                                        confianca=0,
+                                        nivel_risco=nivel_risco,
+                                        x=None,
+                                        y=None,
+                                        width=None,
+                                        height=None
+                                    )
+                            else:
+                                for _, row in df_frame_existente.iterrows():
+                                    if row["classe_detectada"] != "nenhum_objeto":
+                                        todas_deteccoes.append({
+                                            "frame": frame_atual,
+                                            "classe": row["classe_detectada"],
+                                            "confianca": row["confianca"],
+                                            "x": row["x"],
+                                            "y": row["y"],
+                                            "width": row["width"],
+                                            "height": row["height"],
+                                            "nivel_risco": row["nivel_risco"]
+                                        })
+
+                            placeholder_status.info(
+                                f"Frame {frame_atual} analisado | "
+                                f"Detecções: {len(deteccoes)} | "
+                                f"Risco: {nivel_risco}"
+                            )
+
+                            if nivel_risco == "Seguro":
+                                placeholder_risco.success(f"Nível de risco atual: {nivel_risco}")
+                            elif nivel_risco == "Atenção":
+                                placeholder_risco.warning(f"Nível de risco atual: {nivel_risco}")
+                            elif nivel_risco == "Crítico":
+                                placeholder_risco.error(f"Nível de risco atual: {nivel_risco}")
+                            else:
+                                placeholder_risco.info(f"Nível de risco atual: {nivel_risco}")
+
+                        except Exception as erro:
+                            placeholder_status.error(
+                                f"Erro ao analisar frame {frame_atual}: {erro}"
+                            )
+
+                    if ultima_imagem_com_deteccao is not None:
+                        placeholder_video.image(
+                            ultima_imagem_com_deteccao,
+                            caption=f"Simulação em tempo real — frame {frame_atual}",
+                            use_container_width=True
+                        )
+                    else:
+                        placeholder_video.image(
+                            imagem_pil,
+                            caption=f"Simulação em tempo real — frame {frame_atual}",
+                            use_container_width=True
+                        )
+
+                    if len(todas_deteccoes) > 0:
+                        df_deteccoes_video = pd.DataFrame(todas_deteccoes)
+                        placeholder_tabela.dataframe(
+                            df_deteccoes_video,
+                            use_container_width=True
+                        )
+
+                    frame_atual += 1
+                    progresso.progress(min(frame_atual / limite_frames, 1.0))
+
+                    time.sleep(delay_visual)
+
+                cap.release()
+
+                st.success("Simulação finalizada. O vídeo foi registrado e os frames analisados foram salvos no histórico.")
+
+                if len(todas_deteccoes) > 0:
+                    df_final_video = pd.DataFrame(todas_deteccoes)
+
+                    st.markdown("## Resultado final da simulação")
+                    st.dataframe(df_final_video, use_container_width=True)
+
+                    col_res1, col_res2, col_res3 = st.columns(3)
+
+                    col_res1.metric(
+                        "Frames com detecções",
+                        df_final_video["frame"].nunique()
+                    )
+
+                    col_res2.metric(
+                        "Total de detecções",
+                        len(df_final_video)
+                    )
+
+                    col_res3.metric(
+                        "Classes encontradas",
+                        df_final_video["classe"].nunique()
+                    )
+
+                    st.markdown("### Resumo por classe")
+
+                    resumo_classes_video = (
+                        df_final_video["classe"]
+                        .value_counts()
+                        .reset_index()
+                    )
+
+                    resumo_classes_video.columns = ["Classe", "Quantidade"]
+
+                    fig_video = px.bar(
+                        resumo_classes_video,
+                        x="Classe",
+                        y="Quantidade",
+                        text="Quantidade",
+                        title="Detecções por classe durante a simulação"
+                    )
+
+                    fig_video.update_layout(
+                        template="plotly_dark",
+                        title_x=0.02,
+                        height=450
+                    )
+
+                    st.plotly_chart(fig_video, use_container_width=True)
+
+                    csv_video = df_final_video.to_csv(index=False).encode("utf-8")
+
+                    st.download_button(
+                        "Baixar detecções do vídeo em CSV",
+                        data=csv_video,
+                        file_name="deteccoes_video_orbitguard.csv",
+                        mime="text/csv",
+                        use_container_width=True
+                    )
+
+                else:
+                    st.warning("Nenhuma detecção foi registrada durante a simulação.")
